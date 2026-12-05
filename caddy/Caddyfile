@@ -1,0 +1,25 @@
+:8080 {
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	handle /notify/* {
+		reverse_proxy notifier:8000
+	}
+
+	handle /_matrix/* {
+		reverse_proxy continuwuity:6167 {
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle /_continuwuity/* {
+		reverse_proxy continuwuity:6167 {
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle {
+		respond "Not found" 404
+	}
+}

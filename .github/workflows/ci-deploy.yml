@@ -1,0 +1,135 @@
+name: CI and Deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: matrix-service-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test Notifier and Validate Stack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            notifier/requirements.txt
+            notifier/requirements-dev.txt
+
+      - name: Install notifier test dependencies
+        run: pip install -r notifier/requirements-dev.txt
+
+      - name: Run notifier unit tests
+        env:
+          PYTHONPATH: notifier
+        run: python -m pytest -q notifier/tests
+
+      - name: Validate Compose and invariants
+        run: ./scripts/validate.sh
+
+      - name: Validate Caddyfile syntax
+        run: |
+          docker run --rm \
+            -v "$PWD/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            docker.io/library/caddy:2-alpine \
+            caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Build notifier container (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: notifier
+          file: notifier/Containerfile
+          push: false
+          tags: matrix-notifier:ci
+
+  deploy:
+    name: Deploy to Home Server via Tailscale
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Tailscale and host deploy secrets
+        id: deploy_cfg
+        env:
+          TS_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          HOST: ${{ secrets.VPS_HOST }}
+          USER: ${{ secrets.VPS_USER }}
+          KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -n "$TS_ID" ] && [ -n "$TS_SECRET" ] && [ -n "$HOST" ] && [ -n "$USER" ] && [ -n "$KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping home-server deploy until TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET, VPS_HOST, VPS_USER, and VPS_SSH_KEY secrets are configured."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Connect to Tailscale
+        if: steps.deploy_cfg.outputs.ready == 'true'
+        uses: tailscale/github-action@v2
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Sync files and restart pod over Tailscale SSH
+        if: steps.deploy_cfg.outputs.ready == 'true'
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_DEPLOY_DIR: ${{ vars.MATRIX_DEPLOY_DIR || '/opt/matrix_service' }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$VPS_PORT" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          SSH_OPTS="-i ~/.ssh/id_deploy -p $VPS_PORT -o StrictHostKeyChecking=yes"
+          ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" "mkdir -p '$VPS_DEPLOY_DIR/caddy' '$VPS_DEPLOY_DIR/notifier/app'"
+          scp -i ~/.ssh/id_deploy -P "$VPS_PORT" compose.yml .env.example "$VPS_USER@$VPS_HOST:$VPS_DEPLOY_DIR/"
+          scp -i ~/.ssh/id_deploy -P "$VPS_PORT" caddy/Caddyfile "$VPS_USER@$VPS_HOST:$VPS_DEPLOY_DIR/caddy/"
+          scp -i ~/.ssh/id_deploy -P "$VPS_PORT" -r notifier/Containerfile notifier/requirements.txt notifier/app "$VPS_USER@$VPS_HOST:$VPS_DEPLOY_DIR/notifier/"
+
+          ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" "bash -s" <<EOF
+            set -euo pipefail
+            cd "$VPS_DEPLOY_DIR"
+            if [ ! -f .env ]; then
+              echo "ERROR: $VPS_DEPLOY_DIR/.env is missing on the home server" >&2
+              exit 1
+            fi
+            if command -v podman >/dev/null 2>&1; then
+              podman compose build notifier
+              podman compose pull continuwuity caddy cloudflared
+              podman compose down
+              podman compose up -d
+            else
+              docker compose build notifier
+              docker compose pull continuwuity caddy cloudflared
+              docker compose up -d --remove-orphans
+            fi
+            for i in \$(seq 1 20); do
+              if curl -fsS http://127.0.0.1:6167/healthz >/dev/null; then
+                exit 0
+              fi
+              sleep 2
+            done
+            exit 1
+          EOF

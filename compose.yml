@@ -1,0 +1,63 @@
+services:
+  continuwuity:
+    image: forgejo.ellis.link/continuwuation/continuwuity:v26.11.0
+    environment:
+      - CONTINUWUITY_SERVER_NAME=${MATRIX_SERVER_NAME:-urdaibayc.com}
+      - CONTINUWUITY_DATABASE_PATH=/var/lib/continuwuity
+      - CONTINUWUITY_ADDRESS=0.0.0.0
+      - CONTINUWUITY_PORT=6167
+      - CONTINUWUITY_ALLOW_REGISTRATION=false
+      - CONTINUWUITY_ALLOW_FEDERATION=true
+      - CONTINUWUITY_TRUSTED_SERVERS=["matrix.org"]
+    volumes:
+      - ${MATRIX_DATA_DIR:-/srv/matrix}/data:/var/lib/continuwuity
+    networks:
+      - app
+    restart: unless-stopped
+
+  notifier:
+    build:
+      context: ./notifier
+      dockerfile: Containerfile
+    environment:
+      - ENV=${ENV:-production}
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET:-}
+      - MATRIX_HOMESERVER_URL=${MATRIX_HOMESERVER_URL:-http://continuwuity:6167}
+      - MATRIX_ACCESS_TOKEN=${MATRIX_ACCESS_TOKEN:-}
+      - MATRIX_ROOM_ID=${MATRIX_ROOM_ID:-}
+    depends_on:
+      - continuwuity
+    networks:
+      - app
+    restart: unless-stopped
+
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    ports:
+      - "127.0.0.1:6167:8080"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - continuwuity
+      - notifier
+    networks:
+      - app
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  cloudflared:
+    image: docker.io/cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - caddy
+    networks:
+      - app
+    restart: unless-stopped
+
+networks:
+  app:
+    driver: bridge
