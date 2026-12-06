@@ -81,11 +81,12 @@ jobs:
 
       - name: Connect to Tailscale
         if: steps.deploy_cfg.outputs.ready == 'true'
-        uses: tailscale/github-action@v2
+        uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:ci
+          ping: ${{ secrets.VPS_HOST }}
 
       - name: Sync files and restart pod over Tailscale SSH
         if: steps.deploy_cfg.outputs.ready == 'true'
@@ -100,9 +101,9 @@ jobs:
           install -d -m 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
-          ssh-keyscan -p "$VPS_PORT" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -p "$VPS_PORT" "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
-          SSH_OPTS="-i ~/.ssh/id_deploy -p $VPS_PORT -o StrictHostKeyChecking=yes"
+          SSH_OPTS="-i ~/.ssh/id_deploy -p $VPS_PORT -o StrictHostKeyChecking=accept-new"
           ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" "mkdir -p '$VPS_DEPLOY_DIR/caddy' '$VPS_DEPLOY_DIR/notifier/app'"
           scp -i ~/.ssh/id_deploy -P "$VPS_PORT" compose.yml .env.example "$VPS_USER@$VPS_HOST:$VPS_DEPLOY_DIR/"
           scp -i ~/.ssh/id_deploy -P "$VPS_PORT" caddy/Caddyfile "$VPS_USER@$VPS_HOST:$VPS_DEPLOY_DIR/caddy/"
