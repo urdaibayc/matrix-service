@@ -1,6 +1,6 @@
 services:
   continuwuity:
-    image: forgejo.ellis.link/continuwuation/continuwuity:v26.11.0
+    image: forgejo.ellis.link/continuwuation/continuwuity:v26.11.1
     environment:
       - CONTINUWUITY_SERVER_NAME=${MATRIX_SERVER_NAME:-urdaibayc.com}
       - CONTINUWUITY_DATABASE_PATH=/var/lib/continuwuity
